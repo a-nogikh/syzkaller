@@ -34,6 +34,9 @@ type Corpus struct {
 	StatCover  *stat.Val
 
 	focusAreas []*focusAreaState
+	// Programs that belong to focus areas with CoverPCs and a positive weight.
+	focusedProgs []*prog.Prog
+	focusedSet   map[*prog.Prog]struct{}
 }
 
 type focusAreaState struct {
@@ -217,10 +220,21 @@ func (corpus *Corpus) applyFocusAreas(item *Item) {
 			continue
 		}
 		area.saveProgram(item.Prog, prio)
+		corpus.recordFocusedProg(area, item.Prog)
 		if item.areas == nil {
 			item.areas = make(map[*focusAreaState]struct{})
 		}
 		item.areas[area] = struct{}{}
+	}
+}
+
+func (corpus *Corpus) recordFocusedProg(area *focusAreaState, p *prog.Prog) {
+	if _, ok := corpus.focusedSet[p]; !ok && area.Weight > 0 {
+		if corpus.focusedSet == nil {
+			corpus.focusedSet = make(map[*prog.Prog]struct{})
+		}
+		corpus.focusedSet[p] = struct{}{}
+		corpus.focusedProgs = append(corpus.focusedProgs, p)
 	}
 }
 
@@ -265,6 +279,16 @@ func (corpus *Corpus) CallCover() map[string]*CallCov {
 		cc.Cover.Merge(inp.Cover)
 	}
 	return calls
+}
+
+func (corpus *Corpus) FocusAreas() []FocusArea {
+	corpus.mu.RLock()
+	defer corpus.mu.RUnlock()
+	var ret []FocusArea
+	for _, area := range corpus.focusAreas {
+		ret = append(ret, area.FocusArea)
+	}
+	return ret
 }
 
 func (corpus *Corpus) ProgsPerArea() map[string]int {

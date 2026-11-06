@@ -44,12 +44,16 @@ func (corpus *Corpus) Minimize(cover bool) {
 	for _, area := range corpus.focusAreas {
 		area.ProgramsList.clear()
 	}
+	// Don't reuse the slice: FocusedPrograms() callers may still use it.
+	corpus.focusedProgs = nil
+	corpus.focusedSet = nil
 	for _, ctx := range signal.Minimize(inputs) {
 		inp := ctx.(*Item)
 		corpus.progsMap[inp.Sig] = inp
 		corpus.saveProgram(inp.Prog, len(inp.Signal))
 		for area := range inp.areas {
 			area.saveProgram(inp.Prog, area.inAreaPCs(inp.Cover))
+			corpus.recordFocusedProg(area, inp.Prog)
 		}
 	}
 }
