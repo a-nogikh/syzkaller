@@ -171,6 +171,10 @@ func (dc *diffContext) Loop(ctx context.Context) error {
 	}
 
 	g.Go(func() error {
+		if !dc.reproduce() {
+			log.Logf(0, "bug reproduction is disabled")
+			return nil
+		}
 		select {
 		case <-groupCtx.Done():
 			return nil
@@ -189,18 +193,14 @@ func (dc *diffContext) Loop(ctx context.Context) error {
 
 	runner := dc.cfg.runner
 	statTimer := time.NewTicker(5 * time.Minute)
+	defer statTimer.Stop()
 loop:
 	for {
 		select {
 		case <-groupCtx.Done():
 			break loop
 		case <-statTimer.C:
-			vals := make(map[string]int)
-			for _, stat := range stat.Collect(stat.All) {
-				vals[stat.Name] = stat.V
-			}
-			data, _ := json.MarshalIndent(vals, "", "  ")
-			log.Logf(0, "STAT %s", data)
+			logStats()
 		case rep := <-dc.base.Crashes():
 			log.Logf(1, "base crash: %v", rep.Title)
 			dc.reportBaseCrash(groupCtx, rep)
@@ -232,7 +232,7 @@ loop:
 			// A new crash is found on the patched instance.
 			crash := &manager.Crash{Report: rep}
 			ignore := dc.shouldIgnore(crash)
-			need := !ignore && dc.NeedRepro(crash)
+			need := dc.reproduce() && !ignore && dc.NeedRepro(crash)
 			log.Logf(0, "patched crashed: %v [need repro = %v]",
 				rep.Title, need)
 			dc.store.PatchedCrashed(rep)
@@ -244,7 +244,18 @@ loop:
 			}
 		}
 	}
-	return g.Wait()
+	err := g.Wait()
+	logStats()
+	return err
+}
+
+func logStats() {
+	vals := make(map[string]int)
+	for _, stat := range stat.Collect(stat.All) {
+		vals[stat.Name] = stat.V
+	}
+	data, _ := json.MarshalIndent(vals, "", "  ")
+	log.Logf(0, "STAT %s", data)
 }
 
 func (dc *diffContext) handleReproResult(ctx context.Context, ret reproRunnerResult, reproLoop *manager.ReproLoop) {
@@ -397,6 +408,12 @@ func (dc *diffContext) monitorPatchedCoverage(ctx context.Context) error {
 
 // TODO: instead of this limit, consider expotentially growing delays between reproduction attempts.
 const maxReproAttempts = 6
+
+// reproduce returns whether the patched kernel crashes are to be reproduced.
+// If not, the crashes are still recorded, but they are not verified on the base kernel.
+func (dc *diffContext) reproduce() bool {
+	return dc.new.Config().Reproduce
+}
 
 func needReproForTitle(title string) bool {
 	if strings.Contains(title, "no output") ||
