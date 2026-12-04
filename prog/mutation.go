@@ -41,17 +41,21 @@ var DefaultMutateOpts = MutateOpts{
 }
 
 type MutateOpts struct {
-	ExpectedIterations int
-	MutateArgCount     int
-	SquashWeight       int
-	SpliceWeight       int
-	InsertWeight       int
-	MutateArgWeight    int
-	RemoveCallWeight   int
+	ExpectedIterations  int
+	MutateArgCount      int
+	SquashWeight        int
+	SpliceWeight        int
+	InsertWeight        int
+	MutateArgWeight     int
+	RemoveCallWeight    int
+	ApplyTemplateWeight int
+	Guidance            *PatchGuidance
+	UsedTemplate        **CallTemplate
 }
 
 func (o MutateOpts) weight() int {
-	return o.SquashWeight + o.SpliceWeight + o.InsertWeight + o.MutateArgWeight + o.RemoveCallWeight
+	return o.SquashWeight + o.SpliceWeight + o.InsertWeight + o.MutateArgWeight +
+		o.RemoveCallWeight + o.ApplyTemplateWeight
 }
 
 func (p *Prog) MutateWithOpts(rs rand.Source, ncalls int, ct *ChoiceTable, noMutate map[int]bool,
@@ -83,6 +87,11 @@ func (p *Prog) MutateWithOpts(rs rand.Source, ncalls int, ct *ChoiceTable, noMut
 		val -= opts.SpliceWeight
 		if val < 0 {
 			ok = ctx.splice()
+			continue
+		}
+		val -= opts.ApplyTemplateWeight
+		if val < 0 {
+			ok = ctx.applyTemplate()
 			continue
 		}
 		val -= opts.InsertWeight
