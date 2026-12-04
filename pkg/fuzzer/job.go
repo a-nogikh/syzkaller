@@ -464,11 +464,22 @@ func (job *smashJob) run(fuzzer *Fuzzer) {
 			fuzzer.ChoiceTable(),
 			fuzzer.Config.NoMutateCalls,
 			fuzzer.Config.Corpus.Programs())
-		result := fuzzer.execute(job.exec, &queue.Request{
+		req := &queue.Request{
 			Prog:     p,
 			ExecOpts: setFlags(flatrpc.ExecFlagCollectSignal),
 			Stat:     fuzzer.statExecSmash,
-		})
+		}
+		if fuzzer.Config.PatchTest && fuzzer.Config.Collide && rnd.Intn(3) == 0 {
+			baseP := p
+			if rnd.Intn(2) == 0 {
+				baseP = job.p
+			}
+			req = &queue.Request{
+				Prog: fuzzer.collideProg(baseP, rnd),
+				Stat: fuzzer.statExecCollide,
+			}
+		}
+		result := fuzzer.execute(job.exec, req)
 		if result.Stop() {
 			return
 		}
@@ -478,6 +489,15 @@ func (job *smashJob) run(fuzzer *Fuzzer) {
 
 func (job *smashJob) getInfo() *JobInfo {
 	return job.info
+}
+
+func (fuzzer *Fuzzer) collideProg(origP *prog.Prog, rnd *rand.Rand) *prog.Prog {
+	if fuzzer.Config.PatchTest && rnd.Intn(2) == 0 {
+		if p, err := prog.SetupRaceCollide(origP, rnd, fuzzer.Config.EnabledCalls); err == nil {
+			return p
+		}
+	}
+	return randomCollide(origP, rnd)
 }
 
 func randomCollide(origP *prog.Prog, rnd *rand.Rand) *prog.Prog {
