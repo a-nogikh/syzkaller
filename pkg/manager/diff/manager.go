@@ -46,6 +46,8 @@ type Config struct {
 	// the particular base kernel has already been seen to crash with the given title.
 	// It helps reduce the number of unnecessary reproductions.
 	IgnoreCrash func(context.Context, string) (bool, error)
+	// Optional periodic LLM template guidance configuration.
+	Guidance *GuidanceConfig
 
 	runner   runner
 	runRepro func(context.Context, []byte, repro.Environment) (*repro.Result, *repro.Stats, error)
@@ -124,7 +126,9 @@ func Run(ctx context.Context, baseCfg, newCfg *mgrconfig.Config, cfg Config) err
 	eg.Go(func() error {
 		return diffCtx.Loop(ctx)
 	})
-	return eg.Wait()
+	err = eg.Wait()
+	diffCtx.saveGuidanceSummary()
+	return err
 }
 
 type Kernel interface {
@@ -149,8 +153,11 @@ type diffContext struct {
 	new         Kernel
 	patchedOnly chan *Bug
 
-	mu            sync.Mutex
-	reproAttempts map[string]int
+	mu                    sync.Mutex
+	reproAttempts         map[string]int
+	guidanceHistory       []GuidanceCheckInStats
+	guidanceMapper        *patchLineMapper
+	lastGuidanceReasoning string
 }
 
 const (
@@ -188,6 +195,7 @@ func (dc *diffContext) Loop(ctx context.Context) error {
 	})
 
 	g.Go(func() error { return dc.monitorPatchedCoverage(groupCtx) })
+	g.Go(func() error { return dc.guidanceLoop(groupCtx) })
 	g.Go(func() error { return dc.base.Loop(groupCtx) })
 	g.Go(func() error { return dc.new.Loop(groupCtx) })
 

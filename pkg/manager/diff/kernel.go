@@ -47,6 +47,7 @@ type kernelContext struct {
 	candidates chan []fuzzer.Candidate
 	// Once candidates is assigned, candidatesCount holds their original count.
 	candidatesCount atomic.Int64
+	enabledSyscalls atomic.Pointer[map[*prog.Syscall]bool]
 
 	coverFilters    manager.CoverageFilters
 	reportGenerator *manager.ReportGeneratorWrapper
@@ -156,6 +157,13 @@ func (kc *kernelContext) MachineChecked(features flatrpc.Feature,
 	}
 	log.Logf(0, "%s: machine check complete", kc.name)
 	kc.features = features
+	syscallsCopy := make(map[*prog.Syscall]bool, len(syscalls))
+	for c, ok := range syscalls {
+		if ok {
+			syscallsCopy[c] = true
+		}
+	}
+	kc.enabledSyscalls.Store(&syscallsCopy)
 
 	var source queue.Source
 	if kc.source == nil {
@@ -320,4 +328,19 @@ func (kc *kernelContext) Features() flatrpc.Feature {
 
 func (kc *kernelContext) Reporter() *report.Reporter {
 	return kc.reporter
+}
+
+func (kc *kernelContext) FuzzerObj() *fuzzer.Fuzzer {
+	return kc.fuzzer.Load()
+}
+
+func (kc *kernelContext) ReportGenerator() *manager.ReportGeneratorWrapper {
+	return kc.reportGenerator
+}
+
+func (kc *kernelContext) EnabledSyscalls() map[*prog.Syscall]bool {
+	if p := kc.enabledSyscalls.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
