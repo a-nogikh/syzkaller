@@ -19,6 +19,7 @@ const (
 	WorkflowRepro              = WorkflowType("repro")
 	WorkflowReproC             = WorkflowType("repro-c")
 	WorkflowPatchTriage        = WorkflowType("patch-triage")
+	WorkflowPatchGuidance      = WorkflowType("patch-guidance")
 	WorkflowSeedGen            = WorkflowType("seed-gen")
 	WorkflowSeedGenFileLine    = WorkflowType("seed-gen-file-line")
 	WorkflowFindingTriage      = WorkflowType("finding-triage")
@@ -250,4 +251,42 @@ type FindingTriageArgs struct {
 type FindingTriageResult struct {
 	Introduced bool   `jsonschema:"True only if crash was introduced by the tested patch series."`
 	Reasoning  string `jsonschema:"Detailed explanation analyzing crash report against patch diffs."`
+}
+
+type PatchGuidanceArgs struct {
+	TargetArch       string
+	KernelSrc        string
+	KernelConfig     string
+	PatchDiff        string
+	CoverageReport   string
+	CorpusPrograms   string
+	PreviousGuidance string
+	EnabledSyscalls  []string `json:",omitempty"`
+}
+
+type PatchGuidanceField struct {
+	Field     string `jsonschema:"Argument, struct field, or union branch name."`
+	ConstExpr string `jsonschema:"Symbolic constant, OR mask, or int literal." json:",omitempty"`
+	Bitmask   bool   `jsonschema:"True when ConstExpr may be ORed with random flags." json:",omitempty"`
+	StrVal    string `jsonschema:"String or byte value for buffer/string fields." json:",omitempty"`
+}
+
+type PatchGuidanceStep struct {
+	Syscall             string               `jsonschema:"Exact enabled syzkaller syscall name."`
+	Fields              []PatchGuidanceField `jsonschema:"Key field constraints to reach patched code." json:",omitempty"`
+	UseResourceFromStep int                  `jsonschema:"0-based earlier step producing or using fd/handle, or -1."`
+	UseVmaFromStep      int                  `jsonschema:"0-based earlier step VMA to reuse, or -1."`
+	Async               bool                 `jsonschema:"True to run async against the next step." json:",omitempty"`
+}
+
+type PatchGuidanceTemplate struct {
+	ID     string              `jsonschema:"Short kebab-case identifier."`
+	Intent string              `jsonschema:"Which uncovered branch or state transition this covers."`
+	Steps  []PatchGuidanceStep `jsonschema:"Ordered sequence of 1 to 6 syscall building blocks."`
+}
+
+type PatchGuidanceResult struct {
+	Reasoning    string                  `jsonschema:"Carry-over notes: call chains, constants, syscalls/fields."`
+	KeepExisting bool                    `jsonschema:"True on follow-ups to keep active guidance." json:",omitempty"`
+	Templates    []PatchGuidanceTemplate `jsonschema:"Up to 6 syscall templates for fuzzer mutation." json:",omitempty"`
 }
