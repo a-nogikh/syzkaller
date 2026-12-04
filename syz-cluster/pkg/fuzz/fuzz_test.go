@@ -14,6 +14,7 @@ import (
 	pkgbuild "github.com/google/syzkaller/pkg/build"
 	"github.com/google/syzkaller/pkg/db"
 	"github.com/google/syzkaller/pkg/manager"
+	"github.com/google/syzkaller/pkg/manager/diff"
 	"github.com/google/syzkaller/syz-cluster/pkg/api"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,7 +23,7 @@ import (
 // nolint: dupl
 func TestShouldSkipFuzzing(t *testing.T) {
 	t.Run("one empty", func(t *testing.T) {
-		assert.False(t, shouldSkipFuzzing(
+		assert.False(t, ShouldSkipFuzzing(
 			pkgbuild.SectionHashes{},
 			pkgbuild.SectionHashes{
 				Text: map[string]string{"A": "1"},
@@ -30,7 +31,7 @@ func TestShouldSkipFuzzing(t *testing.T) {
 		))
 	})
 	t.Run("equal symbols", func(t *testing.T) {
-		assert.True(t, shouldSkipFuzzing(
+		assert.True(t, ShouldSkipFuzzing(
 			pkgbuild.SectionHashes{
 				Text: map[string]string{"A": "1", "B": "2"},
 				Data: map[string]string{"C": "1", "D": "2"},
@@ -42,7 +43,7 @@ func TestShouldSkipFuzzing(t *testing.T) {
 		))
 	})
 	t.Run("ignore known variables", func(t *testing.T) {
-		assert.True(t, shouldSkipFuzzing(
+		assert.True(t, ShouldSkipFuzzing(
 			pkgbuild.SectionHashes{
 				Text: map[string]string{"A": "1", "B": "2"},
 				Data: map[string]string{"C": "1", "raw_data": "A", "vermagic": "A"},
@@ -54,7 +55,7 @@ func TestShouldSkipFuzzing(t *testing.T) {
 		))
 	})
 	t.Run("same len, different hashes", func(t *testing.T) {
-		assert.False(t, shouldSkipFuzzing(
+		assert.False(t, ShouldSkipFuzzing(
 			pkgbuild.SectionHashes{
 				Text: map[string]string{"A": "1", "B": "2"},
 			},
@@ -62,7 +63,7 @@ func TestShouldSkipFuzzing(t *testing.T) {
 				Text: map[string]string{"A": "1", "B": "different"},
 			},
 		))
-		assert.False(t, shouldSkipFuzzing(
+		assert.False(t, ShouldSkipFuzzing(
 			pkgbuild.SectionHashes{
 				Text: map[string]string{"A": "1", "B": "2"},
 				Data: map[string]string{"C": "1", "D": "2"},
@@ -74,7 +75,7 @@ func TestShouldSkipFuzzing(t *testing.T) {
 		))
 	})
 	t.Run("different len, same hashes", func(t *testing.T) {
-		assert.False(t, shouldSkipFuzzing(
+		assert.False(t, ShouldSkipFuzzing(
 			pkgbuild.SectionHashes{
 				Text: map[string]string{"A": "1", "B": "2"},
 			},
@@ -84,7 +85,7 @@ func TestShouldSkipFuzzing(t *testing.T) {
 		))
 	})
 	t.Run("ignored variable only in one kernel", func(t *testing.T) {
-		assert.True(t, shouldSkipFuzzing(
+		assert.True(t, ShouldSkipFuzzing(
 			pkgbuild.SectionHashes{
 				Text: map[string]string{"A": "1"},
 				Data: map[string]string{"C": "1", "vermagic": "A"},
@@ -97,7 +98,7 @@ func TestShouldSkipFuzzing(t *testing.T) {
 	})
 	t.Run("new data symbol, same data len", func(t *testing.T) {
 		// The ignored variable in base must not hide the new symbol in patched.
-		assert.False(t, shouldSkipFuzzing(
+		assert.False(t, ShouldSkipFuzzing(
 			pkgbuild.SectionHashes{
 				Text: map[string]string{"A": "1"},
 				Data: map[string]string{"C": "1", "vermagic": "A"},
@@ -109,7 +110,7 @@ func TestShouldSkipFuzzing(t *testing.T) {
 		))
 	})
 	t.Run("removed data symbol", func(t *testing.T) {
-		assert.False(t, shouldSkipFuzzing(
+		assert.False(t, ShouldSkipFuzzing(
 			pkgbuild.SectionHashes{
 				Text: map[string]string{"A": "1"},
 				Data: map[string]string{"C": "1", "D": "2"},
@@ -221,4 +222,21 @@ func TestFilterFindingCandidates(t *testing.T) {
 	candidates := FilterFindingCandidates(bugs)
 	require.Len(t, candidates, 1)
 	assert.Equal(t, "candidate crash 1", candidates[0].Title)
+}
+
+func TestPrepareGuidanceConfigDoesNotMutateCaller(t *testing.T) {
+	assert.Nil(t, prepareGuidanceConfig(nil, [][]byte{[]byte("diff")}))
+
+	orig := &diff.GuidanceConfig{Workdir: "/tmp/work"}
+	patches := [][]byte{[]byte("patch1")}
+	got := prepareGuidanceConfig(orig, patches)
+	require.NotNil(t, got)
+	assert.NotSame(t, orig, got)
+	assert.Empty(t, orig.Patches, "caller-owned GuidanceConfig must not be mutated")
+	assert.Equal(t, patches, got.Patches)
+
+	explicit := [][]byte{[]byte("custom")}
+	orig2 := &diff.GuidanceConfig{Patches: explicit}
+	got2 := prepareGuidanceConfig(orig2, patches)
+	assert.Equal(t, explicit, got2.Patches, "explicit Patches must be preserved")
 }
