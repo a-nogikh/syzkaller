@@ -25,6 +25,8 @@ type Stats struct {
 	statExecTime            *stat.Val
 	statExecGenerate        *stat.Val
 	statExecFuzz            *stat.Val
+	statExecGuided          *stat.Val
+	statGuidedHits          *stat.Val
 	statExecCandidate       *stat.Val
 	statExecTriage          *stat.Val
 	statExecMinimize        *stat.Val
@@ -66,6 +68,10 @@ func newStats(target *prog.Target) Stats {
 			stat.StackedGraph("exec")),
 		statExecFuzz: stat.New("exec fuzz", "Executions of mutated programs",
 			stat.Rate{}, stat.StackedGraph("exec")),
+		statExecGuided: stat.New("exec guided", "Executions of LLM template-guided programs",
+			stat.Rate{}, stat.StackedGraph("exec")),
+		statGuidedHits: stat.New("guided corpus hits", "Corpus additions attributed to LLM templates",
+			stat.NoGraph),
 		statExecCandidate: stat.New("exec candidate", "Executions of candidate programs",
 			stat.Rate{}, stat.StackedGraph("exec")),
 		statExecTriage: stat.New("exec triage", "Executions of corpus triage programs",
