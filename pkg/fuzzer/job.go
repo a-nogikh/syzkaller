@@ -501,6 +501,21 @@ func (job *smashJob) run(fuzzer *Fuzzer) {
 	const iters = 25
 	rnd := fuzzer.rand()
 	for range iters {
+		if fuzzer.Config.PatchTest && fuzzer.Config.Collide && rnd.Intn(3) == 0 {
+			baseP := job.p
+			if rnd.Intn(2) == 0 {
+				baseP = fuzzer.mutateProg(job.p, rnd)
+			}
+			result := fuzzer.execute(job.exec, &queue.Request{
+				Prog: fuzzer.collideProg(baseP, rnd),
+				Stat: fuzzer.statExecCollide,
+			})
+			if result.Stop() {
+				return
+			}
+			job.info.Execs.Add(1)
+			continue
+		}
 		p := fuzzer.mutateProg(job.p, rnd)
 		result := fuzzer.execute(job.exec, &queue.Request{
 			Prog:     p,
@@ -516,6 +531,15 @@ func (job *smashJob) run(fuzzer *Fuzzer) {
 
 func (job *smashJob) getInfo() *JobInfo {
 	return job.info
+}
+
+func (fuzzer *Fuzzer) collideProg(origP *prog.Prog, rnd *rand.Rand) *prog.Prog {
+	if fuzzer.Config.PatchTest && rnd.Intn(2) == 0 {
+		if p, err := prog.SetupRaceCollide(origP, rnd, fuzzer.Config.EnabledCalls); err == nil {
+			return p
+		}
+	}
+	return randomCollide(origP, rnd)
 }
 
 func randomCollide(origP *prog.Prog, rnd *rand.Rand) *prog.Prog {
