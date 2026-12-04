@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAssignRandomAsync(t *testing.T) {
@@ -210,4 +211,89 @@ dup(r2)
 			assert.True(t, exists)
 		}
 	}
+}
+
+func TestSetupRaceCollideLifecycle(t *testing.T) {
+	target, err := GetTarget("linux", "amd64")
+	require.NoError(t, err)
+	rnd := rand.New(rand.NewSource(1))
+
+	t.Run("fd_setup_and_close_synthesis", func(t *testing.T) {
+		p, err := target.Deserialize([]byte(`r0 = openat(0xffffffffffffff9c, &AUTO='./file1\x00', 0x42, 0x1ff)
+fallocate(r0, 0x0, 0x0, 0x1000)
+write(r0, &AUTO="01010101", 0x4)
+`), Strict)
+		require.NoError(t, err)
+
+		sawClose, sawUnrolled := false, false
+		for range 100 {
+			collided, err := SetupRaceCollide(p, rnd, nil)
+			require.NoError(t, err)
+			require.NoError(t, collided.validate())
+			// First openat in setup must remain synchronous.
+			assert.False(t, collided.Calls[0].Props.Async)
+			for _, c := range collided.Calls {
+				if c.Meta.Name == "close" {
+					sawClose = true
+				}
+			}
+			if len(collided.Calls) >= 8 {
+				sawUnrolled = true
+			}
+		}
+		assert.True(t, sawClose, "expected synthesized close() destructor")
+		assert.True(t, sawUnrolled, "expected multi-trial lifecycle unrolling")
+	})
+
+	t.Run("vma_setup_and_munmap_synthesis", func(t *testing.T) {
+		p, err := target.Deserialize([]byte(`mmap(&(0x7f0000001000/0x4000)=nil, 0x4000, 0x3, 0x32, 0xffffffffffffffff, 0x0)
+madvise(&(0x7f0000001000/0x4000)=nil, 0x4000, 0x4)
+`), Strict)
+		require.NoError(t, err)
+
+		sawPartialMunmap, sawFullMunmap := false, false
+		for range 100 {
+			collided, err := SetupRaceCollide(p, rnd, nil)
+			require.NoError(t, err)
+			require.NoError(t, collided.validate())
+			assert.False(t, collided.Calls[0].Props.Async, "mmap setup must remain synchronous")
+			for _, c := range collided.Calls {
+				if c.Meta.Name == "munmap" {
+					switch c.Args[1].(*ConstArg).Val {
+					case 0x1000:
+						sawPartialMunmap = true
+					case 0x4000:
+						sawFullMunmap = true
+					}
+				}
+			}
+		}
+		assert.True(t, sawPartialMunmap, "expected partial VMA-splitting munmap")
+		assert.True(t, sawFullMunmap, "expected full-range munmap")
+	})
+}
+
+func TestSetupRaceCollideRandomLinux(t *testing.T) {
+	target, err := GetTarget("linux", "amd64")
+	require.NoError(t, err)
+	rs := rand.NewSource(42)
+	rnd := rand.New(rs)
+	ct := target.DefaultChoiceTable()
+
+	succeeded := 0
+	for range 300 {
+		p := target.Generate(rs, 8, ct)
+		// Ensure pre-existing FailNth never conflicts with Rerun.
+		if len(p.Calls) > 0 {
+			p.Calls[0].Props.FailNth = 3
+		}
+		collided, err := SetupRaceCollide(p, rnd, nil)
+		if err != nil {
+			continue
+		}
+		require.NoError(t, collided.validate())
+		assert.LessOrEqual(t, len(collided.Calls), MaxCalls)
+		succeeded++
+	}
+	assert.Greater(t, succeeded, 250)
 }
