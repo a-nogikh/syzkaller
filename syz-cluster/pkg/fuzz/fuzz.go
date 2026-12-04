@@ -48,6 +48,8 @@ type Params struct {
 	Debug          bool
 	// Store is required and records differential fuzzing state and artifacts.
 	Store *manager.DiffFuzzerStore
+	// Optional periodic LLM template guidance configuration.
+	Guidance *diff.GuidanceConfig
 
 	// Optional callbacks used to report findings and query crash status.
 	OnBaseCrash       func(ctx context.Context, title string)
@@ -61,7 +63,7 @@ func Run(ctx context.Context, params *Params) error {
 	if err != nil {
 		return err
 	}
-	if shouldSkipFuzzing(params.BaseSymbols, params.PatchedSymbols) {
+	if ShouldSkipFuzzing(params.BaseSymbols, params.PatchedSymbols) {
 		return ErrSkipFuzzing
 	}
 	base, patched := params.Base, params.Patched
@@ -77,6 +79,9 @@ func Run(ctx context.Context, params *Params) error {
 	var patches [][]byte
 	if params.Series != nil {
 		patches = params.Series.PatchBodies()
+	}
+	if params.Guidance != nil && len(params.Guidance.Patches) == 0 {
+		params.Guidance.Patches = patches
 	}
 	diff.PatchFocusAreas(patched, patches, params.BaseSymbols.Text, params.PatchedSymbols.Text)
 	if params.Series != nil {
@@ -108,6 +113,7 @@ func Run(ctx context.Context, params *Params) error {
 			PatchedOnly:        bugs,
 			BaseCrashes:        baseCrashes,
 			Store:              params.Store,
+			Guidance:           params.Guidance,
 			MaxTriageTime:      params.Timeout / 2,
 			FuzzToReachPatched: fuzzToReachPatched(params.Config),
 			IgnoreCrash: func(ctx context.Context, title string) (bool, error) {
@@ -247,7 +253,8 @@ var ignoreLinuxVariables = map[string]bool{
 	"init_uts_ns":  true,
 }
 
-func shouldSkipFuzzing(base, patched pkgbuild.SectionHashes) bool {
+// ShouldSkipFuzzing reports whether base and patched kernels have identical ELF symbol hashes.
+func ShouldSkipFuzzing(base, patched pkgbuild.SectionHashes) bool {
 	if len(base.Text) == 0 || len(patched.Text) == 0 {
 		// Likely, something went wrong during the kernel build step.
 		log.Logf(0, "skipped the binary equality check because some of them have 0 symbols")

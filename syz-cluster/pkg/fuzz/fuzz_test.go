@@ -22,7 +22,7 @@ import (
 // nolint: dupl
 func TestShouldSkipFuzzing(t *testing.T) {
 	t.Run("one empty", func(t *testing.T) {
-		assert.False(t, shouldSkipFuzzing(
+		assert.False(t, ShouldSkipFuzzing(
 			pkgbuild.SectionHashes{},
 			pkgbuild.SectionHashes{
 				Text: map[string]string{"A": "1"},
@@ -30,7 +30,7 @@ func TestShouldSkipFuzzing(t *testing.T) {
 		))
 	})
 	t.Run("equal symbols", func(t *testing.T) {
-		assert.True(t, shouldSkipFuzzing(
+		assert.True(t, ShouldSkipFuzzing(
 			pkgbuild.SectionHashes{
 				Text: map[string]string{"A": "1", "B": "2"},
 				Data: map[string]string{"C": "1", "D": "2"},
@@ -42,7 +42,7 @@ func TestShouldSkipFuzzing(t *testing.T) {
 		))
 	})
 	t.Run("ignore known variables", func(t *testing.T) {
-		assert.True(t, shouldSkipFuzzing(
+		assert.True(t, ShouldSkipFuzzing(
 			pkgbuild.SectionHashes{
 				Text: map[string]string{"A": "1", "B": "2"},
 				Data: map[string]string{"C": "1", "raw_data": "A", "vermagic": "A"},
@@ -54,7 +54,7 @@ func TestShouldSkipFuzzing(t *testing.T) {
 		))
 	})
 	t.Run("same len, different hashes", func(t *testing.T) {
-		assert.False(t, shouldSkipFuzzing(
+		assert.False(t, ShouldSkipFuzzing(
 			pkgbuild.SectionHashes{
 				Text: map[string]string{"A": "1", "B": "2"},
 			},
@@ -62,7 +62,7 @@ func TestShouldSkipFuzzing(t *testing.T) {
 				Text: map[string]string{"A": "1", "B": "different"},
 			},
 		))
-		assert.False(t, shouldSkipFuzzing(
+		assert.False(t, ShouldSkipFuzzing(
 			pkgbuild.SectionHashes{
 				Text: map[string]string{"A": "1", "B": "2"},
 				Data: map[string]string{"C": "1", "D": "2"},
@@ -74,7 +74,7 @@ func TestShouldSkipFuzzing(t *testing.T) {
 		))
 	})
 	t.Run("different len, same hashes", func(t *testing.T) {
-		assert.False(t, shouldSkipFuzzing(
+		assert.False(t, ShouldSkipFuzzing(
 			pkgbuild.SectionHashes{
 				Text: map[string]string{"A": "1", "B": "2"},
 			},
@@ -84,7 +84,7 @@ func TestShouldSkipFuzzing(t *testing.T) {
 		))
 	})
 	t.Run("ignored variable only in one kernel", func(t *testing.T) {
-		assert.True(t, shouldSkipFuzzing(
+		assert.True(t, ShouldSkipFuzzing(
 			pkgbuild.SectionHashes{
 				Text: map[string]string{"A": "1"},
 				Data: map[string]string{"C": "1", "vermagic": "A"},
@@ -97,7 +97,7 @@ func TestShouldSkipFuzzing(t *testing.T) {
 	})
 	t.Run("new data symbol, same data len", func(t *testing.T) {
 		// The ignored variable in base must not hide the new symbol in patched.
-		assert.False(t, shouldSkipFuzzing(
+		assert.False(t, ShouldSkipFuzzing(
 			pkgbuild.SectionHashes{
 				Text: map[string]string{"A": "1"},
 				Data: map[string]string{"C": "1", "vermagic": "A"},
@@ -109,7 +109,7 @@ func TestShouldSkipFuzzing(t *testing.T) {
 		))
 	})
 	t.Run("removed data symbol", func(t *testing.T) {
-		assert.False(t, shouldSkipFuzzing(
+		assert.False(t, ShouldSkipFuzzing(
 			pkgbuild.SectionHashes{
 				Text: map[string]string{"A": "1"},
 				Data: map[string]string{"C": "1", "D": "2"},
