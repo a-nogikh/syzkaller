@@ -39,13 +39,18 @@ const (
 )
 
 type localParams struct {
-	Workdir    string
-	BaseCommit string
-	PatchFile  string
-	Duration   time.Duration
-	CacheSize  uint64
-	Repro      bool
-	Debug      bool
+	Workdir     string
+	BaseCommit  string
+	PatchFile   string
+	Duration    time.Duration
+	CacheSize   uint64
+	Repro       bool
+	Debug       bool
+	LLM         bool
+	LLMProvider string
+	LLMModel    string
+	LLMCache    bool
+	LLMDryRun   bool
 }
 
 // localRun builds the base and the patched kernels (or takes them from the cache)
@@ -57,6 +62,7 @@ type localRun struct {
 	sessionDir string
 	cache      *artifactCache
 	repo       *kernelRepo
+	guidance   *diff.GuidanceConfig
 }
 
 func runLocal(params localParams) error {
@@ -137,6 +143,21 @@ func (r *localRun) run() error {
 		return err
 	}
 	patch := series.Patches[0].Body
+	if r.LLM {
+		r.guidance, err = newGuidanceConfig(r.ctx, llmOptions{
+			ProviderName: r.LLMProvider,
+			Model:        r.LLMModel,
+			CacheDir:     filepath.Join(r.Workdir, "cache", "aflow"),
+			CacheEnabled: r.LLMCache,
+			Workdir:      filepath.Join(r.sessionDir, "llm", "aflow-tmp"),
+			ArtifactsDir: filepath.Join(r.sessionDir, "llm"),
+			Patches:      series.PatchBodies(),
+			Debug:        r.Debug,
+		})
+		if err != nil {
+			return err
+		}
+	}
 	target, err := selectTarget(series)
 	if err != nil {
 		return err
@@ -156,6 +177,24 @@ func (r *localRun) run() error {
 	image, err := r.cache.image(r.ctx)
 	if err != nil {
 		return err
+	}
+	if r.LLMDryRun {
+		patchedBuild, err := r.buildKernel("patched", commit, patch, target.KernelConfig, image)
+		if err != nil {
+			return err
+		}
+		if err := r.repo.checkout(commit, patch); err != nil {
+			return err
+		}
+		fuzzCfg.CorpusURLs = nil
+		patched, err := r.managerConfig(fuzzconfig.GeneratePatched, &fuzzCfg, "patched", patchedBuild, image)
+		if err != nil {
+			return err
+		}
+		if err := mgrconfig.Complete(patched); err != nil {
+			return fmt.Errorf("failed to complete the patched config: %w", err)
+		}
+		return runDryRunAndLog(r.ctx, patched, r.guidance)
 	}
 
 	baseBuild, err := r.buildKernel("base", commit, nil, target.KernelConfig, image)
@@ -318,6 +357,7 @@ func (r *localRun) fuzz(base, patched *mgrconfig.Config, baseBuild, patchedBuild
 		CorpusFiles:    corpusFiles,
 		Debug:          r.Debug,
 		Store:          store,
+		Guidance:       r.guidance,
 		OnBaseCrash: func(ctx context.Context, title string) {
 			if err := knownCrashes.Add(title); err != nil {
 				log.Errorf("failed to save the base crash: %v", err)
@@ -371,6 +411,7 @@ func (r *localRun) summary(store *manager.DiffFuzzerStore) error {
 			}
 		}
 	}
+	appendLLMSummary(summary, filepath.Join(r.sessionDir, "llm", "template_stats.json"))
 	file := filepath.Join(r.sessionDir, "summary.txt")
 	if err := osutil.WriteFile(file, summary.Bytes()); err != nil {
 		return err

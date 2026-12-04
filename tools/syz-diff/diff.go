@@ -16,6 +16,7 @@ package main
 import (
 	"flag"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/google/syzkaller/pkg/aflow"
@@ -39,6 +40,11 @@ var (
 	flagRepro      = flag.Bool("repro", true, "reproduce the crashes found on the patched kernel (with -workdir)")
 	flagCacheSize  = flag.String("cache-size", "100GB", "max size of the kernel build/download cache in -workdir"+
 		" (e.g. 500MB, 100GB, 1TB)")
+	flagLLM         = flag.Bool("llm", false, "enable periodic LLM template guidance during fuzzing")
+	flagLLMProvider = flag.String("llm-provider", "gemini", "LLM provider for -llm ('gemini' or 'vertex')")
+	flagLLMModel    = flag.String("llm-model", "", "override LLM model name (default: aflow.CoreModel)")
+	flagLLMCache    = flag.Bool("llm-cache", true, "cache LLM calls in <workdir>/cache/aflow")
+	flagLLMDryRun   = flag.Bool("llm-dry-run", false, "run 1 offline LLM guidance check-in without booting VMs and exit")
 )
 
 func main() {
@@ -63,13 +69,18 @@ func main() {
 			log.Fatalf("invalid -cache-size: %v", err)
 		}
 		err = runLocal(localParams{
-			Workdir:    *flagWorkdir,
-			BaseCommit: *flagBaseCommit,
-			PatchFile:  *flagPatch,
-			Duration:   *flagTime,
-			CacheSize:  cacheSize,
-			Repro:      *flagRepro,
-			Debug:      *flagDebug,
+			Workdir:     *flagWorkdir,
+			BaseCommit:  *flagBaseCommit,
+			PatchFile:   *flagPatch,
+			Duration:    *flagTime,
+			CacheSize:   cacheSize,
+			Repro:       *flagRepro,
+			Debug:       *flagDebug,
+			LLM:         *flagLLM || *flagLLMDryRun,
+			LLMProvider: *flagLLMProvider,
+			LLMModel:    *flagLLMModel,
+			LLMCache:    *flagLLMCache,
+			LLMDryRun:   *flagLLMDryRun,
 		})
 		if err != nil {
 			log.Fatal(err)
@@ -77,28 +88,57 @@ func main() {
 		return
 	}
 
-	baseCfg, err := mgrconfig.LoadFile(*flagBaseConfig)
-	if err != nil {
-		log.Fatalf("base config: %v", err)
-	}
-
+	ctx := vm.ShutdownCtx()
 	newCfg, err := mgrconfig.LoadFile(*flagNewConfig)
 	if err != nil {
 		log.Fatalf("new config: %v", err)
 	}
 
+	var patches [][]byte
 	if *flagPatch != "" {
 		data, err := os.ReadFile(*flagPatch)
 		if err != nil {
 			log.Fatal(err)
 		}
-		diff.PatchFocusAreas(newCfg, [][]byte{data}, nil, nil)
+		patches = [][]byte{data}
+		diff.PatchFocusAreas(newCfg, patches, nil, nil)
 	}
 
-	ctx := vm.ShutdownCtx()
+	var gcfg *diff.GuidanceConfig
+	if *flagLLM || *flagLLMDryRun {
+		if len(patches) == 0 {
+			log.Fatalf("-patch must be set together with -llm or -llm-dry-run")
+		}
+		gcfg, err = newGuidanceConfig(ctx, llmOptions{
+			ProviderName: *flagLLMProvider,
+			Model:        *flagLLMModel,
+			CacheDir:     filepath.Join(newCfg.Workdir, "cache", "aflow"),
+			CacheEnabled: *flagLLMCache,
+			Workdir:      filepath.Join(newCfg.Workdir, "llm", "aflow-tmp"),
+			ArtifactsDir: filepath.Join(newCfg.Workdir, "llm"),
+			Patches:      patches,
+			Debug:        *flagDebug,
+		})
+		if err != nil {
+			log.Fatal(err)
+		}
+		if *flagLLMDryRun {
+			if err := runDryRunAndLog(ctx, newCfg, gcfg); err != nil {
+				log.Fatal(err)
+			}
+			return
+		}
+	}
+
+	baseCfg, err := mgrconfig.LoadFile(*flagBaseConfig)
+	if err != nil {
+		log.Fatalf("base config: %v", err)
+	}
+
 	err = diff.Run(ctx, baseCfg, newCfg, diff.Config{
-		Store: &manager.DiffFuzzerStore{BasePath: newCfg.Workdir},
-		Debug: *flagDebug,
+		Store:    &manager.DiffFuzzerStore{BasePath: newCfg.Workdir},
+		Guidance: gcfg,
+		Debug:    *flagDebug,
 	})
 	if err != nil {
 		log.Fatal(err)
