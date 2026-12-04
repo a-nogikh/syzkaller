@@ -19,16 +19,15 @@ type BackportCommit struct {
 	Comment string `json:"comment"`
 }
 
-// linuxFixBackports() cherry-picks the commits necessary to compile/run older Linux kernel releases.
-func linuxFixBackports(repo *gitRepo, extraCommits ...BackportCommit) error {
-	_, err := BackportCommits(repo,
+// LinuxFixBackports cherry-picks the commits necessary to compile/run older Linux kernel releases.
+func LinuxFixBackports(repo Repo, extraCommits ...BackportCommit) (bool, error) {
+	return BackportCommits(repo,
 		append(
 			slices.Clone(pickLinuxCommits),
 			extraCommits...,
 		),
 		defaultLinuxRepo,
 	)
-	return err
 }
 
 // BackportCommits conditionally cherry-picks the given commits into the repository.
@@ -46,6 +45,10 @@ func BackportCommits(repo Repo, commits []BackportCommit, remoteRepoURL string) 
 				// There's no reason to backport a fix.
 				continue
 			}
+		}
+		if contains, err := repo.Contains(info.FixHash); err == nil && contains {
+			// The fix commit is already present.
+			continue
 		}
 		if remoteRepoURL != "" {
 			err := repo.fetchRemote(remoteRepoURL, info.FixHash)
@@ -81,24 +84,23 @@ var pickLinuxCommits = []BackportCommit{
 		// Compiling v4.6..v5.11 with a modern objtool, w/o this patch, results in the
 		// following issue, when compiling with clang:
 		// arch/x86/entry/thunk_64.o: warning: objtool: missing symbol table
-		// We don't bisect that far back with neither clang nor gcc, so this should be fine:
 		// Title: objtool: Don't fail on missing symbol table
-		FixHash: `1d489151e9f9d1647110277ff77282fe4d96d09b`,
+		GuiltyHash: `442f04c34a1a467759d024a1d2c1df0f744dcb06`,
+		FixHash:    `1d489151e9f9d1647110277ff77282fe4d96d09b`,
 	},
 	{
 		// With newer compiler versions, kernel compilation fails with:
 		// subcmd-util.h:56:23: error: pointer may be used after ‘realloc’ [-Werror=use-after-free]
 		// 56 |                 ret = realloc(ptr, size);
-		// The guilty commit is from 2015, we don't bisect that far.
 		// Title: libsubcmd: Fix use-after-free for realloc(..., 0)
-		FixHash: `52a9dab6d892763b2a8334a568bd4e2c1a6fde66`,
+		GuiltyHash: `2f4ce5ec1d447beb42143a9653716a2ab025161e`,
+		FixHash:    `52a9dab6d892763b2a8334a568bd4e2c1a6fde66`,
 	},
 	{
 		// A number of old releases fail with KASAN: use-after-free in task_active_pid_ns.
-		// The problem was actually present so long ago that we do not need to check whether
-		// the guilty commit is present. We don't bisect that back (v2.*) anyway.
 		// Title: pid: take a reference when initializing `cad_pid`
-		FixHash: `0711f0d7050b9e07c44bc159bbc64ac0a1022c7f`,
+		GuiltyHash: `9ec52099e4b8678a60e9f93e41ad87885d64f3e6`,
+		FixHash:    `0711f0d7050b9e07c44bc159bbc64ac0a1022c7f`,
 	},
 	{
 		// Fixes the following error:
@@ -150,5 +152,12 @@ var pickLinuxCommits = []BackportCommit{
 		// Title: x86/vdso: Conditionally export __vdso_sgx_enter_enclave()
 		GuiltyHash: `84664369520170f48546c55cbc1f3fbde9b1e140`,
 		FixHash:    `45be2ad007a9c6bea70249c4cf3e4905afe4caeb`,
+	},
+	{
+		// Fixes `error: assignment discards 'const' qualifier from pointer target type [-Werror=discarded-qualifiers]`
+		// in tools/lib/bpf/libbpf.c when compiling with glibc >= 2.42 (C23).
+		// Title: libbpf: Fix -Wdiscarded-qualifiers under C23
+		GuiltyHash: `f8a05692de060a889fe5b9eb00cc8f1fc8935899`,
+		FixHash:    `d70f79fef65810faf64dbae1f3a1b5623cdb2345`,
 	},
 }
