@@ -96,7 +96,9 @@ type triageJob struct {
 	fuzzer   *Fuzzer
 	queue    queue.Executor
 	// Set of calls that gave potential new coverage.
-	calls map[int]*triageCall
+	calls    map[int]*triageCall
+	template *prog.CallTemplate
+	credited atomic.Bool
 
 	info *JobInfo
 }
@@ -253,6 +255,12 @@ func (job *triageJob) handleCall(call int, info *triageCall) (*focusTier, string
 		RawCover: info.rawCover,
 	}
 	job.fuzzer.Config.Corpus.Save(input)
+	if job.template != nil && call >= 0 && callBelongsToTemplate(p, call, job.template) &&
+		job.credited.CompareAndSwap(false, true) {
+		job.template.NewSignalHits.Add(1)
+		job.fuzzer.noteGuidedHit(job.template)
+		job.fuzzer.statGuidedHits.Add(1)
+	}
 	return smashOrigTier, callName
 }
 

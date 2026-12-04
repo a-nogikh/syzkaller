@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pkgfeatures "github.com/google/syzkaller/pkg/vminfo/features"
@@ -41,6 +42,13 @@ type Fuzzer struct {
 	ctFocused    bool
 	ctMu         sync.RWMutex
 	ctRegenerate chan struct{}
+
+	guidanceMu          sync.RWMutex
+	guidanceActive      atomic.Bool
+	guidance            *prog.PatchGuidance
+	guidanceSetAt       time.Time
+	guidanceFingerprint string
+	timeNow             func() time.Time
 
 	execQueues
 }
@@ -145,9 +153,15 @@ func newExecQueues(fuzzer *Fuzzer) execQueues {
 		})
 		totalWeight += tier.weight
 	}
+	genWeight := totalWeight * fuzzWeight
+	if genWeight == 0 {
+		// When no focus tier is active (e.g. all configured focus areas matched
+		// 0 PCs), keep genFuzz weighted > 0 so queue.Weighted still serves requests.
+		genWeight = 1.0
+	}
 	weighted = append(weighted, queue.WeightedSource{
 		Source: queue.Callback(fuzzer.genFuzz),
-		Weight: totalWeight * fuzzWeight,
+		Weight: genWeight,
 	})
 	sources = append(sources, queue.Weighted(fuzzer.rand(), weighted...))
 	ret.source = queue.Order(sources...)
@@ -172,8 +186,13 @@ func (fuzzer *Fuzzer) executeWithFlags(executor queue.Executor, req *queue.Reque
 }
 
 func (fuzzer *Fuzzer) prepare(req *queue.Request, flags ProgFlags, attempt int) {
+	fuzzer.prepareWithTemplate(req, flags, attempt, nil)
+}
+
+func (fuzzer *Fuzzer) prepareWithTemplate(req *queue.Request, flags ProgFlags, attempt int,
+	tmpl *prog.CallTemplate) {
 	req.OnDone(func(req *queue.Request, res *queue.Result) bool {
-		return fuzzer.processResult(req, res, flags, attempt)
+		return fuzzer.processResult(req, res, flags, attempt, tmpl)
 	})
 }
 
@@ -182,7 +201,8 @@ func (fuzzer *Fuzzer) enqueue(executor queue.Executor, req *queue.Request, flags
 	executor.Submit(req)
 }
 
-func (fuzzer *Fuzzer) processResult(req *queue.Request, res *queue.Result, flags ProgFlags, attempt int) bool {
+func (fuzzer *Fuzzer) processResult(req *queue.Request, res *queue.Result, flags ProgFlags,
+	attempt int, tmpl *prog.CallTemplate) bool {
 	// If we are already triaging this exact prog, this is flaky coverage.
 	// Hanged programs are harmful as they consume executor procs.
 	dontTriage := flags&progInTriage > 0 || res.Status == queue.Hanged
@@ -209,6 +229,7 @@ func (fuzzer *Fuzzer) processResult(req *queue.Request, res *queue.Result, flags
 				flags:    flags,
 				queue:    queue.Append(),
 				calls:    triage,
+				template: tmpl,
 				info: &JobInfo{
 					Name: req.Prog.String(),
 					Type: jobType,
@@ -334,20 +355,33 @@ func (fuzzer *Fuzzer) genFuzz() *queue.Request {
 		mutateRate = 0.5
 	}
 	var req *queue.Request
+	var tmpl *prog.CallTemplate
 	rnd := fuzzer.rand()
-	if rnd.Float64() < mutateRate {
-		req = mutateProgRequest(fuzzer, rnd)
-	}
-	if req == nil {
-		req = genProgRequest(fuzzer, rnd)
+	if g, share := fuzzer.activeGuidanceAndShare(); g != nil && share > 0 && rnd.Float64() < share {
+		if rnd.Float64() < 0.7 {
+			req, tmpl = mutateGuidedProgRequest(fuzzer, rnd, g)
+		}
+		if req == nil {
+			req, tmpl = genGuidedProgRequest(fuzzer, rnd, g)
+		}
+	} else {
+		if rnd.Float64() < mutateRate {
+			req = mutateProgRequest(fuzzer, rnd)
+		}
+		if req == nil {
+			req = genProgRequest(fuzzer, rnd)
+		}
 	}
 	if fuzzer.Config.Collide && rnd.Intn(3) == 0 {
 		req = &queue.Request{
 			Prog: fuzzer.collideProg(req.Prog, rnd),
 			Stat: fuzzer.statExecCollide,
 		}
+		tmpl = nil
+	} else if tmpl != nil {
+		tmpl.Execs.Add(1)
 	}
-	fuzzer.prepare(req, 0, 0)
+	fuzzer.prepareWithTemplate(req, 0, 0, tmpl)
 	return req
 }
 
