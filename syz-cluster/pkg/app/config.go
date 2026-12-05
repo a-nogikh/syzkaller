@@ -39,6 +39,8 @@ type AppConfig struct {
 type AIConfig struct {
 	// The name of the GCP Secret Manager secret containing the Gemini API key.
 	GeminiAPIKey string `yaml:"geminiAPIKey"`
+	// Enable periodic LLM patch guidance during differential fuzzing.
+	FuzzGuidance bool `yaml:"fuzzGuidance"`
 }
 
 func (c *AIConfig) Empty() bool {

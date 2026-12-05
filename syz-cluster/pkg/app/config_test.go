@@ -65,3 +65,30 @@ func TestOwnEmails(t *testing.T) {
 	want := []string{"bot@dashapi.com", "bot@kernel.org", "bot@smtp.com"}
 	require.Equal(t, want, got)
 }
+
+func TestAIConfigFuzzGuidance(t *testing.T) {
+	dir := t.TempDir()
+
+	defaultPath := filepath.Join(dir, "default.yaml")
+	require.NoError(t, os.WriteFile(defaultPath, []byte(`
+URL: https://example.com
+aiConfig:
+  geminiAPIKey: "gcp-secret:key"
+`), 0644))
+	cfg, err := loadConfig(defaultPath)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.AI)
+	require.False(t, cfg.AI.FuzzGuidance)
+
+	enabledPath := filepath.Join(dir, "enabled.yaml")
+	require.NoError(t, os.WriteFile(enabledPath, []byte(`
+URL: https://example.com
+aiConfig:
+  geminiAPIKey: "gcp-secret:key"
+  fuzzGuidance: true
+`), 0644))
+	cfg, err = loadConfig(enabledPath)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.AI)
+	require.True(t, cfg.AI.FuzzGuidance)
+}
