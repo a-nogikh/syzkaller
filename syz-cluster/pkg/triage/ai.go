@@ -43,6 +43,7 @@ type AIFindingTriageResult struct {
 }
 
 const (
+	aflowCacheDir           = "/tmp/aflow-cache"
 	aiEvaluationTimeout     = time.Hour
 	aiFindingTriageTimeout  = 15 * time.Minute
 	seriesTriageTokenLimit  = 5 * 1000 * 1000  // 5M tokens
@@ -70,22 +71,31 @@ type AIClient struct {
 }
 
 func NewAIClient(ctx context.Context, config *app.AppConfig, tracer debugtracer.DebugTracer) (*AIClient, error) {
+	if config == nil || config.AI.Empty() {
+		return nil, fmt.Errorf("AI config is empty")
+	}
 	if tracer == nil {
 		tracer = &debugtracer.NullTracer{}
 	}
 
-	apiKey, err := gcpsecret.Resolve(ctx, config.AI.GeminiAPIKey)
+	secretCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	apiKey, err := gcpsecret.Resolve(secretCtx, config.AI.GeminiAPIKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve Gemini API key: %w", err)
 	}
+	apiKeys := gemini.ParseAPIKeys(apiKey)
+	if len(apiKeys) == 0 {
+		return nil, fmt.Errorf("resolved Gemini API key is empty")
+	}
 
-	cache, err := aflow.NewCache("/tmp/aflow-cache", 1024*1024*1024)
+	cache, err := aflow.NewCache(aflowCacheDir, 1024*1024*1024)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create aflow cache: %w", err)
 	}
 
 	provider, err := gemini.NewProvider(ctx, gemini.Config{
-		APIKeys: gemini.ParseAPIKeys(apiKey),
+		APIKeys: apiKeys,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize LLM provider: %w", err)
@@ -96,6 +106,14 @@ func NewAIClient(ctx context.Context, config *app.AppConfig, tracer debugtracer.
 		cache:    cache,
 		tracer:   tracer,
 	}, nil
+}
+
+func (c *AIClient) Provider() backend.Provider {
+	return c.provider
+}
+
+func (c *AIClient) Cache() *aflow.Cache {
+	return c.cache
 }
 
 func (c *AIClient) Close() error {
@@ -135,7 +153,7 @@ func (c *AIClient) execute(ctx context.Context, flowType ai.WorkflowType, args a
 
 	outputs, execErr := workflowDesc.Execute(ctx, initialState, aflow.ExecuteOptions{
 		Provider:   c.provider,
-		Workdir:    "/tmp/aflow-cache",
+		Workdir:    aflowCacheDir,
 		Cache:      c.cache,
 		OnEvent:    onEvent,
 		TokenLimit: tokenLimit,
