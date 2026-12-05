@@ -9,6 +9,7 @@ loreArchives:
 directList: syzbot@lists.linux.dev
 aiConfig:
   geminiAPIKey: "gcp-secret:syz-cluster-gemini-key"
+  fuzzGuidance: true
 trees:
   - name: net
     URL: https://kernel.googlesource.com/pub/scm/linux/kernel/git/netdev/net.git
