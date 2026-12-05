@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/google/syzkaller/pkg/build"
 	"github.com/google/syzkaller/pkg/debugtracer"
 	"github.com/google/syzkaller/pkg/log"
 	"github.com/google/syzkaller/pkg/manager"
@@ -25,7 +26,7 @@ import (
 	"github.com/google/syzkaller/prog"
 	"github.com/google/syzkaller/syz-cluster/pkg/api"
 	"github.com/google/syzkaller/syz-cluster/pkg/app"
-	"github.com/google/syzkaller/syz-cluster/pkg/build"
+	clusterbuild "github.com/google/syzkaller/syz-cluster/pkg/build"
 	"github.com/google/syzkaller/syz-cluster/pkg/fuzz"
 	"github.com/google/syzkaller/syz-cluster/pkg/fuzzconfig"
 	"github.com/google/syzkaller/syz-cluster/pkg/triage"
@@ -68,24 +69,80 @@ func main() {
 	osutil.MkdirAll(artifactsDir)
 	store := &manager.DiffFuzzerStore{BasePath: artifactsDir}
 
-	// We want to only cancel the run() operation in order to be able to also report
-	// the final test result back.
-	runCtx, cancel := context.WithTimeout(context.Background(), d)
-	defer cancel()
-	err = run(runCtx, config, client, d, store)
-	status := api.TestPassed // TODO: what about TestFailed?
-	if errors.Is(err, fuzz.ErrSkipFuzzing) {
-		status = api.TestSkipped
-	} else if err != nil && !errors.Is(err, context.DeadlineExceeded) {
-		app.Errorf("the step failed: %v", err)
+	// Until there's a way to pass the log.Logger object and capture all,
+	// use the global log collection.
+	const MB = 1000000
+	log.EnableLogCaching(100000, 10*MB)
+
+	ai := newFuzzAI(*flagRepository)
+	defer ai.Close()
+
+	var status string
+	series, err := client.GetSessionSeries(ctx, *flagSession)
+	if err != nil {
+		app.Errorf("the step failed: failed to query the series info: %v", err)
 		status = api.TestError
+	} else {
+		baseSymbols, patchedSymbols := readKernelSymbolHashes()
+		if fuzz.ShouldSkipFuzzing(baseSymbols, patchedSymbols) {
+			status = api.TestSkipped
+		} else {
+			// Use the outer ctx for AIClient creation so the shared client remains usable for
+			// post-fuzz finding triage after the fuzzing timeout expires.
+			guidance := ai.prepareGuidance(ctx, config, series, *flagWorkdir, store.BasePath)
+			// We want to only cancel the run() operation in order to be able to also report
+			// the final test result back.
+			runCtx, cancel := context.WithTimeout(ctx, d)
+			defer cancel()
+			runErr := run(runCtx, fuzzRunParams{
+				config:         config,
+				client:         client,
+				series:         series,
+				baseSymbols:    baseSymbols,
+				patchedSymbols: patchedSymbols,
+				timeout:        d,
+				store:          store,
+				guidance:       guidance,
+			})
+			status = classifyRunStatus(runErr, runCtx.Err())
+			if status == api.TestError {
+				app.Errorf("the step failed: %v", runErr)
+			}
+		}
 	}
 	log.Logf(0, "fuzzing is finished")
 	logFinalState(store)
-	triageUnreproducedFindings(ctx, config, client, store)
+	if series != nil && status != api.TestSkipped {
+		triageUnreproducedFindings(ctx, config, client, series, store, ai)
+	}
 	if err := reportStatus(ctx, config, client, status, store); err != nil {
 		app.Fatalf("failed to update the test: %v", err)
 	}
+}
+
+func classifyRunStatus(err, runCtxErr error) string {
+	if errors.Is(err, fuzz.ErrSkipFuzzing) {
+		return api.TestSkipped
+	}
+	if err == nil || (errors.Is(err, context.DeadlineExceeded) && errors.Is(runCtxErr, context.DeadlineExceeded)) {
+		return api.TestPassed // TODO: what about TestFailed?
+	}
+	return api.TestError
+}
+
+func readKernelSymbolHashes() (build.SectionHashes, build.SectionHashes) {
+	// These are saved by the build step.
+	baseSymbols, err := clusterbuild.ReadSymbolHashes("/base")
+	if err != nil {
+		log.Errorf("failed to read base symbol hashes: %v", err)
+	}
+	patchedSymbols, err := clusterbuild.ReadSymbolHashes("/patched")
+	if err != nil {
+		log.Errorf("failed to read patched symbol hashes: %v", err)
+	}
+	log.Logf(0, "extracted %d text symbol hashes for base and %d for patched",
+		len(baseSymbols.Text), len(patchedSymbols.Text))
+	return baseSymbols, patchedSymbols
 }
 
 func readFuzzConfig() *api.FuzzConfig {
@@ -117,40 +174,32 @@ func logFinalState(store *manager.DiffFuzzerStore) {
 	}
 }
 
-func run(ctx context.Context, config *api.FuzzConfig, client *api.Client,
-	timeout time.Duration, store *manager.DiffFuzzerStore) error {
-	series, err := client.GetSessionSeries(ctx, *flagSession)
-	if err != nil {
-		return fmt.Errorf("failed to query the series info: %w", err)
-	}
+type fuzzRunParams struct {
+	config         *api.FuzzConfig
+	client         *api.Client
+	series         *api.Series
+	baseSymbols    build.SectionHashes
+	patchedSymbols build.SectionHashes
+	timeout        time.Duration
+	store          *manager.DiffFuzzerStore
+	guidance       *diff.GuidanceConfig
+}
 
-	// Until there's a way to pass the log.Logger object and capture all,
-	// use the global log collection.
-	const MB = 1000000
-	log.EnableLogCaching(100000, 10*MB)
-
-	base, err := fuzzconfig.GenerateBase(config)
+func run(ctx context.Context, p fuzzRunParams) error {
+	base, err := fuzzconfig.GenerateBase(p.config)
 	if err != nil {
 		return fmt.Errorf("failed to prepare base config: %w", err)
 	}
 	base.Workdir = filepath.Join(*flagWorkdir, "base")
-	patched, err := fuzzconfig.GeneratePatched(config)
+	patched, err := fuzzconfig.GeneratePatched(p.config)
 	if err != nil {
 		return fmt.Errorf("failed to prepare patched config: %w", err)
 	}
 	patched.Workdir = filepath.Join(*flagWorkdir, "patched")
-
-	// These are saved by the build step.
-	baseSymbols, err := build.ReadSymbolHashes("/base")
-	if err != nil {
-		log.Errorf("failed to read base symbol hashes: %v", err)
+	if *flagRepository != "" {
+		base.KernelSrc = *flagRepository
+		patched.KernelSrc = *flagRepository
 	}
-	patchedSymbols, err := build.ReadSymbolHashes("/patched")
-	if err != nil {
-		log.Errorf("failed to read patched symbol hashes: %v", err)
-	}
-	log.Logf(0, "extracted %d text symbol hashes for base and %d for patched",
-		len(baseSymbols.Text), len(patchedSymbols.Text))
 
 	eg, groupCtx := errgroup.WithContext(ctx)
 	statusCtx, stopStatus := context.WithCancel(groupCtx)
@@ -159,14 +208,15 @@ func run(ctx context.Context, config *api.FuzzConfig, client *api.Client,
 		return fuzz.Run(groupCtx, &fuzz.Params{
 			Base:           base,
 			Patched:        patched,
-			BaseSymbols:    baseSymbols,
-			PatchedSymbols: patchedSymbols,
-			Config:         config,
-			Series:         series,
-			Timeout:        timeout,
-			Store:          store,
+			BaseSymbols:    p.baseSymbols,
+			PatchedSymbols: p.patchedSymbols,
+			Config:         p.config,
+			Series:         p.series,
+			Timeout:        p.timeout,
+			Store:          p.store,
+			Guidance:       p.guidance,
 			OnBaseCrash: func(ctx context.Context, title string) {
-				err := client.UploadBaseFinding(ctx, &api.BaseFindingInfo{
+				err := p.client.UploadBaseFinding(ctx, &api.BaseFindingInfo{
 					BuildID: *flagBaseBuild,
 					Title:   title,
 				})
@@ -175,13 +225,13 @@ func run(ctx context.Context, config *api.FuzzConfig, client *api.Client,
 				}
 			},
 			OnBug: func(ctx context.Context, bug *diff.Bug) {
-				err := reportFinding(ctx, client, bug.Report, bug.Repro, nil)
+				err := reportFinding(ctx, p.client, bug.Report, bug.Repro, nil)
 				if err != nil {
 					app.Errorf("failed to report a finding %q: %v", bug.Report.Title, err)
 				}
 			},
 			ShouldIgnoreCrash: func(ctx context.Context, title string) (bool, error) {
-				ret, err := client.BaseFindingStatus(ctx, &api.BaseFindingInfo{
+				ret, err := p.client.BaseFindingStatus(ctx, &api.BaseFindingInfo{
 					BuildID: *flagBaseBuild,
 					Title:   title,
 				})
@@ -211,9 +261,9 @@ func run(ctx context.Context, config *api.FuzzConfig, client *api.Client,
 			var useStore *manager.DiffFuzzerStore
 			if time.Since(lastArtifactUpdate) > artifactUploadPeriod {
 				lastArtifactUpdate = time.Now()
-				useStore = store
+				useStore = p.store
 			}
-			err := reportStatus(statusCtx, config, client, api.TestRunning, useStore)
+			err := reportStatus(statusCtx, p.config, p.client, api.TestRunning, useStore)
 			if err != nil {
 				app.Errorf("failed to update status: %v", err)
 			}
@@ -314,17 +364,109 @@ func (lw *LimitedWriter) Write(p []byte) (n int, err error) {
 	return
 }
 
-func triageUnreproducedFindings(ctx context.Context, config *api.FuzzConfig, client *api.Client,
-	store *manager.DiffFuzzerStore) {
-	if *flagRepository == "" {
-		return
+// fuzzAI manages lazy, shared initialization of the AI client and patched kernel
+// checkout across both live LLM patch guidance and post-fuzz finding triage.
+type fuzzAI struct {
+	repoDir        string
+	appConfig      *app.AppConfig
+	configLoaded   bool
+	client         *triage.AIClient
+	workspaceReady bool
+
+	loadConfig func() (*app.AppConfig, error)
+	newClient  func(context.Context, *app.AppConfig, debugtracer.DebugTracer) (*triage.AIClient, error)
+	setupRepo  func(string, *api.FuzzConfig, *api.Series, debugtracer.DebugTracer) error
+}
+
+func newFuzzAI(repoDir string) *fuzzAI {
+	return &fuzzAI{
+		repoDir:    repoDir,
+		loadConfig: app.Config,
+		newClient:  triage.NewAIClient,
+		setupRepo:  setupTriageWorkspace,
 	}
-	appConfig, err := app.Config()
+}
+
+func (f *fuzzAI) Close() {
+	if f.client != nil {
+		f.client.Close()
+		f.client = nil
+	}
+}
+
+func (f *fuzzAI) config() *app.AppConfig {
+	if !f.configLoaded {
+		f.configLoaded = true
+		cfg, err := f.loadConfig()
+		if err != nil {
+			log.Logf(0, "failed to load app config for AI features: %v", err)
+			return nil
+		}
+		f.appConfig = cfg
+	}
+	return f.appConfig
+}
+
+func (f *fuzzAI) ensureClient(ctx context.Context) (*triage.AIClient, error) {
+	if f.client != nil {
+		return f.client, nil
+	}
+	tracer := &debugtracer.GenericTracer{TraceWriter: log.VerboseWriter(0)}
+	client, err := f.newClient(ctx, f.config(), tracer)
 	if err != nil {
-		log.Logf(0, "failed to load app config for finding triage: %v", err)
+		return nil, err
+	}
+	f.client = client
+	return f.client, nil
+}
+
+func (f *fuzzAI) ensureWorkspace(config *api.FuzzConfig, series *api.Series) error {
+	if f.workspaceReady {
+		return nil
+	}
+	tracer := &debugtracer.GenericTracer{TraceWriter: log.VerboseWriter(0)}
+	if err := f.setupRepo(f.repoDir, config, series, tracer); err != nil {
+		return err
+	}
+	f.workspaceReady = true
+	return nil
+}
+
+func shouldEnableGuidance(appCfg *app.AppConfig, series *api.Series, repoDir string) bool {
+	return repoDir != "" &&
+		appCfg != nil && !appCfg.AI.Empty() && appCfg.AI.FuzzGuidance &&
+		series != nil && len(series.Patches) > 0 && !series.IsStableRC()
+}
+
+func (f *fuzzAI) prepareGuidance(ctx context.Context, config *api.FuzzConfig, series *api.Series,
+	workdir, artifactsDir string) *diff.GuidanceConfig {
+	if !shouldEnableGuidance(f.config(), series, f.repoDir) {
+		return nil
+	}
+	aiClient, err := f.ensureClient(ctx)
+	if err != nil {
+		log.Logf(0, "failed to initialize AI client for fuzz guidance: %v", err)
+		return nil
+	}
+	if err := f.ensureWorkspace(config, series); err != nil {
+		log.Logf(0, "failed to prepare workspace for fuzz guidance: %v", err)
+		return nil
+	}
+	return &diff.GuidanceConfig{
+		Provider:     aiClient.Provider(),
+		Cache:        aiClient.Cache(),
+		Workdir:      filepath.Join(workdir, "llm-tmp"),
+		ArtifactsDir: filepath.Join(artifactsDir, "llm"),
+	}
+}
+
+func triageUnreproducedFindings(ctx context.Context, config *api.FuzzConfig, client *api.Client,
+	series *api.Series, store *manager.DiffFuzzerStore, ai *fuzzAI) {
+	if ai.repoDir == "" {
 		return
 	}
-	if appConfig.AI == nil || appConfig.AI.Empty() {
+	appConfig := ai.config()
+	if appConfig == nil || appConfig.AI.Empty() {
 		return
 	}
 
@@ -333,26 +475,18 @@ func triageUnreproducedFindings(ctx context.Context, config *api.FuzzConfig, cli
 		return
 	}
 
-	series, err := client.GetSessionSeries(ctx, *flagSession)
-	if err != nil || series == nil {
-		log.Logf(0, "failed to query series for AI triage: %v", err)
-		return
-	}
 	if series.IsStableRC() {
 		log.Logf(0, "skipping AI finding triage for stable RC series")
 		return
 	}
 
-	tracer := &debugtracer.GenericTracer{TraceWriter: log.VerboseWriter(0)}
-	aiClient, err := triage.NewAIClient(ctx, appConfig, tracer)
+	aiClient, err := ai.ensureClient(ctx)
 	if err != nil {
 		log.Logf(0, "failed to initialize AI client for finding triage: %v", err)
 		return
 	}
-	defer aiClient.Close()
 
-	err = setupTriageWorkspace(config, series, tracer)
-	if err != nil {
+	if err := ai.ensureWorkspace(config, series); err != nil {
 		log.Logf(0, "failed to prepare workspace for AI triage: %v", err)
 		return
 	}
@@ -371,8 +505,9 @@ func triageUnreproducedFindings(ctx context.Context, config *api.FuzzConfig, cli
 	}
 }
 
-func setupTriageWorkspace(config *api.FuzzConfig, series *api.Series, tracer debugtracer.DebugTracer) error {
-	ws, err := workspace.New(*flagRepository, tracer)
+func setupTriageWorkspace(repoDir string, config *api.FuzzConfig, series *api.Series,
+	tracer debugtracer.DebugTracer) error {
+	ws, err := workspace.New(repoDir, tracer)
 	if err != nil {
 		return fmt.Errorf("failed to initialize workspace: %w", err)
 	}
