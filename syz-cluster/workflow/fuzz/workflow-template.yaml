@@ -32,6 +32,7 @@ spec:
             - sh
             - -c
             - |
+              set -e
               git clone --shared -c remote.origin.fetch="+refs/heads/*:refs/heads/*" /kernel-repo /workdir/repo
               git -C /workdir/repo commit-graph write --reachable
               chown -R syzkaller:syzkaller /workdir/repo
